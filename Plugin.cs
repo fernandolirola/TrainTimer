@@ -1,7 +1,10 @@
 using System;
-using System.Linq;
+using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
+using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
+using KeyboardShortcut = BepInEx.Unity.IL2CPP.Configuration.KeyboardShortcut;
 using Comfort.Common;
 using EFT;
 using EFT.Interactive;
@@ -9,6 +12,8 @@ using EFT.MovingPlatforms;
 using EFT.UI;
 using EFT.UI.BattleTimer;
 using HarmonyLib;
+using SPTushonka.Reflection.Il2Cpp;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 #pragma warning disable CS0618 // CustomTextMeshProUGUI is what the game declares the field as
@@ -42,16 +47,48 @@ public enum TrainPhase
 /// game's own extraction list, and optionally as a small line on screen.
 /// </summary>
 [BepInPlugin("com.zezinho.traintimer", "zezinho-TrainTimer", "1.0.1")]
-public class Plugin : BaseUnityPlugin
+[BepInDependency("com.sptushonka.core")]
+public class Plugin : BasePlugin
 {
+    internal static ManualLogSource LogSource = null!;
     internal static ConfigEntry<bool> Enabled = null!;
     internal static ConfigEntry<Language> Lang = null!;
     internal static ConfigEntry<bool> InExtractionList = null!;
-    private ConfigEntry<bool> _overlay = null!;
-    private ConfigEntry<Corner> _corner = null!;
-    private ConfigEntry<int> _fontSize = null!;
-    private ConfigEntry<KeyboardShortcut> _toggleKey = null!;
+    internal static ConfigEntry<bool> Overlay = null!;
+    internal static ConfigEntry<Corner> OverlayCorner = null!;
+    internal static ConfigEntry<int> FontSize = null!;
+    internal static ConfigEntry<KeyboardShortcut> ToggleKey = null!;
 
+
+    public override void Load()
+    {
+        LogSource = Log;
+        Enabled = Config.Bind("1. General", "Enabled", true, "Show the armored train times in raid.");
+        Lang = Config.Bind("1. General", "Language", Language.English, "Language of the train texts.");
+        InExtractionList = Config.Bind("2. Extraction List", "Show In Extraction List", true, "Show the train times on the train's row of the extraction list.");
+        Overlay = Config.Bind("3. Overlay", "Show Overlay", false, "Also show the train time as a line on screen at all times.");
+        OverlayCorner = Config.Bind("3. Overlay", "Corner", Corner.TopRight, "Screen corner for the overlay line.");
+        FontSize = Config.Bind("3. Overlay", "Font Size", 18, new ConfigDescription("Size of the overlay text.", new AcceptableValueRange<int>(10, 40)));
+        ToggleKey = Config.Bind("3. Overlay", "Toggle Key", new KeyboardShortcut(KeyCode.None), "Key to hide or show the overlay during the raid.");
+
+        AddComponent<TrainOverlay>();
+        foreach (var patch in new ModulePatch[] { new TimerTextPatch(), new TimerActivePatch(), new VisitedStatusPatch() })
+        {
+            try
+            {
+                patch.Enable();
+            }
+            catch (Exception ex)
+            {
+                Log.LogWarning($"Extraction list times not applied: {ex.Message}");
+            }
+        }
+    }
+}
+
+/// <summary>The optional line on screen.</summary>
+public class TrainOverlay : MonoBehaviour
+{
     private Locomotive? _train;
     private GameWorld? _world;
     private float _nextSearch;
@@ -59,29 +96,13 @@ public class Plugin : BaseUnityPlugin
     private GUIStyle? _style;
     private string _text = "";
 
-    private void Awake()
+    public TrainOverlay(IntPtr pointer) : base(pointer)
     {
-        Enabled = Config.Bind("1. General", "Enabled", true, "Show the armored train times in raid.");
-        Lang = Config.Bind("1. General", "Language", Language.English, "Language of the train texts.");
-        InExtractionList = Config.Bind("2. Extraction List", "Show In Extraction List", true, "Show the train times on the train's row of the extraction list.");
-        _overlay = Config.Bind("3. Overlay", "Show Overlay", false, "Also show the train time as a line on screen at all times.");
-        _corner = Config.Bind("3. Overlay", "Corner", Corner.TopRight, "Screen corner for the overlay line.");
-        _fontSize = Config.Bind("3. Overlay", "Font Size", 18, new ConfigDescription("Size of the overlay text.", new AcceptableValueRange<int>(10, 40)));
-        _toggleKey = Config.Bind("3. Overlay", "Toggle Key", new KeyboardShortcut(KeyCode.None), "Key to hide or show the overlay during the raid.");
-
-        try
-        {
-            ExtractionListPatch.Enable(new Harmony("com.zezinho.traintimer"));
-        }
-        catch (Exception ex)
-        {
-            Logger.LogWarning($"Extraction list times not applied: {ex.Message}");
-        }
     }
 
     private void Update()
     {
-        if (_toggleKey.Value.IsDown()) _visible = !_visible;
+        if (Plugin.ToggleKey.Value.IsDown()) _visible = !_visible;
 
         var world = Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
         if (world != _world)
@@ -90,7 +111,7 @@ public class Plugin : BaseUnityPlugin
             _train = null;
             _nextSearch = 0f;
         }
-        if (world == null || !Enabled.Value || !_overlay.Value)
+        if (world == null || !Plugin.Enabled.Value || !Plugin.Overlay.Value)
         {
             _text = "";
             return;
@@ -108,13 +129,13 @@ public class Plugin : BaseUnityPlugin
     {
         if (!_visible || string.IsNullOrEmpty(_text)) return;
         _style ??= new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold };
-        _style.fontSize = _fontSize.Value;
+        _style.fontSize = Plugin.FontSize.Value;
 
         var content = new GUIContent(_text);
         var size = _style.CalcSize(content);
         const float margin = 12f;
-        var x = _corner.Value is Corner.TopLeft or Corner.BottomLeft ? margin : Screen.width - size.x - margin;
-        var y = _corner.Value is Corner.TopLeft or Corner.TopRight ? margin : Screen.height - size.y - margin;
+        var x = Plugin.OverlayCorner.Value is Corner.TopLeft or Corner.BottomLeft ? margin : Screen.width - size.x - margin;
+        var y = Plugin.OverlayCorner.Value is Corner.TopLeft or Corner.TopRight ? margin : Screen.height - size.y - margin;
         var rect = new Rect(x, y, size.x, size.y);
 
         // dark outline keeps the text readable on bright snow and sky
@@ -127,8 +148,6 @@ public class Plugin : BaseUnityPlugin
 
 internal static class Schedule
 {
-    private static readonly AccessTools.FieldRef<MovingPlatform, DateTime> Depart = AccessTools.FieldRefAccess<MovingPlatform, DateTime>("_depart");
-
     private static bool Pt => Plugin.Lang.Value == Language.Portuguese;
 
     /// <summary>
@@ -138,11 +157,11 @@ internal static class Schedule
     public static TrainPhase Phase(Locomotive train, out TimeSpan left)
     {
         left = TimeSpan.Zero;
-        var depart = Depart(train);
+        var depart = train._depart.ToManaged();
         var timing = train._travelStateTiming;
         if (depart == default || timing == null || timing.Length <= (int)Locomotive.ETravelState.Departing) return TrainPhase.Unknown;
 
-        var now = DateTimeExtensions.UtcNow;
+        var now = DateTimeExtensions.UtcNow.ToManaged();
         var arrives = depart.AddSeconds(timing[(int)Locomotive.ETravelState.Arrived]);
         var leaves = depart.AddSeconds(timing[(int)Locomotive.ETravelState.Departing]);
         if (now < arrives)
@@ -182,59 +201,62 @@ internal static class Schedule
 /// The game lists the train exit with "??:??:??" until you reach it. On that row, the timer shows the time until
 /// the train arrives or leaves, and the exit name says which of the two it is.
 /// </summary>
-internal static class ExtractionListPatch
+internal static class ExtractionList
 {
-    private static AccessTools.FieldRef<ExitTimerPanel, ExfiltrationPoint>? _point;
-    private static AccessTools.FieldRef<ExitTimerPanel, CustomTextMeshProUGUI>? _name;
-
-    public static void Enable(Harmony harmony)
+    public static Locomotive? TrainOf(ExitTimerPanel panel)
     {
-        _point = AccessTools.FieldRefAccess<ExitTimerPanel, ExfiltrationPoint>("_point");
-        _name = AccessTools.FieldRefAccess<ExitTimerPanel, CustomTextMeshProUGUI>("_pointName");
-        var setText = AccessTools.Method(typeof(ExitTimerPanel), nameof(ExitTimerPanel.SetTimerText), [typeof(TimeSpan)])
-            ?? throw new MissingMethodException("ExitTimerPanel.SetTimerText");
-        var setActive = AccessTools.Method(typeof(ExitTimerPanel), nameof(ExitTimerPanel.SetTimerTextActive))
-            ?? throw new MissingMethodException("ExitTimerPanel.SetTimerTextActive");
-        harmony.Patch(setText, postfix: new HarmonyMethod(typeof(ExtractionListPatch), nameof(AfterSetText)));
-        harmony.Patch(setActive, postfix: new HarmonyMethod(typeof(ExtractionListPatch), nameof(AfterSetActive)));
-        var updateVisited = AccessTools.Method(typeof(ExitTimerPanel), nameof(ExitTimerPanel.UpdateVisitedStatus))
-            ?? throw new MissingMethodException("ExitTimerPanel.UpdateVisitedStatus");
-        harmony.Patch(updateVisited, postfix: new HarmonyMethod(typeof(ExtractionListPatch), nameof(AfterUpdateVisited)));
-    }
-
-    private static Locomotive? TrainOf(ExitTimerPanel panel)
-    {
-        if (!Plugin.Enabled.Value || !Plugin.InExtractionList.Value || _point is null) return null;
-        var point = _point(panel);
+        if (!Plugin.Enabled.Value || !Plugin.InExtractionList.Value) return null;
+        var point = panel._point;
         if (point == null || !point.HasRequirements) return null;
-        return point.Requirements.OfType<TrainRequirement>().FirstOrDefault()?.Locomotive;
+        foreach (var requirement in point.Requirements)
+            if (requirement is TrainRequirement train) return train.Locomotive;
+        return null;
     }
+}
 
-    private static void AfterSetActive(ExitTimerPanel __instance)
+public class TimerActivePatch : ModulePatch
+{
+    protected override MethodBase GetTargetMethod() => AccessTools.Method(typeof(ExitTimerPanel), nameof(ExitTimerPanel.SetTimerTextActive));
+
+    [PatchPostfix]
+    public static void Postfix(ExitTimerPanel __instance)
     {
-        if (TrainOf(__instance) != null) __instance.TimerText.gameObject.SetActive(true);
+        if (ExtractionList.TrainOf(__instance) != null) __instance.TimerText.gameObject.SetActive(true);
     }
+}
 
-    // once the exit is visited the game shows requirement tips and fence rep where the timer sits
-    private static void AfterUpdateVisited(ExitTimerPanel __instance)
+// once the exit is visited the game shows requirement tips and fence rep where the timer sits
+public class VisitedStatusPatch : ModulePatch
+{
+    protected override MethodBase GetTargetMethod() => AccessTools.Method(typeof(ExitTimerPanel), nameof(ExitTimerPanel.UpdateVisitedStatus));
+
+    [PatchPostfix]
+    public static void Postfix(ExitTimerPanel __instance)
     {
-        if (TrainOf(__instance) == null) return;
+        if (ExtractionList.TrainOf(__instance) == null) return;
         if (__instance._itemsObject != null) __instance._itemsObject.SetActive(false);
         if (__instance._discountStats != null) __instance._discountStats.SetActive(false);
     }
+}
 
-    private static void AfterSetText(ExitTimerPanel __instance)
+public class TimerTextPatch : ModulePatch
+{
+    protected override MethodBase GetTargetMethod() =>
+        AccessTools.Method(typeof(ExitTimerPanel), nameof(ExitTimerPanel.SetTimerText), [typeof(Il2CppSystem.TimeSpan)]);
+
+    [PatchPostfix]
+    public static void Postfix(ExitTimerPanel __instance)
     {
         try
         {
-            if (TrainOf(__instance) is not { } train) return;
+            if (ExtractionList.TrainOf(__instance) is not { } train) return;
             var phase = Schedule.Phase(train, out var left);
             if (phase == TrainPhase.Unknown) return;
 
             __instance.TimerText.gameObject.SetActive(true);
             __instance.TimerText.text = phase == TrainPhase.Gone ? "--:--" : Schedule.Clock(left);
-            if (_name is not null && _point is not null && _name(__instance) is { } name)
-                name.text = $"{_point(__instance).Settings.Name.Localized()} ({Schedule.Tag(phase)})";
+            if (__instance._pointName is { } name)
+                name.text = $"{__instance._point.Settings.Name.Localized()} ({Schedule.Tag(phase)})";
         }
         catch
         {
